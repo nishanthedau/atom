@@ -1,0 +1,420 @@
+ATOM SIM MANUAL
+Hydrogen quantum orbital visualizer with superposition and phase view
+Project: ~/Desktop/atom-sim
+Build: ./build.sh    Run: ./build/atom_sim
+
+Credits and scope
+-----------------
+This project is an original implementation inspired by "Simulating Atoms in C++"
+by kavan (github.com/kavan010/Atoms). The physics is the standard textbook
+solution of the hydrogen atom. The code, architecture, launcher, palettes,
+superposition engine and export path are written from scratch.
+
+Part 1 - what the program does
+------------------------------
+The program takes one to four quantum states, each described by the integers
+n, l and m plus a real weight and a real phase, samples points in 3D space
+according to the resulting quantum probability density, and draws those points
+as a colored cloud in an OpenGL window.
+
+There are two color modes:
+  density mode (default): color follows the probability density at the point,
+  using one of four heat palettes. Brighter means more probable.
+  phase mode: color follows the complex phase (argument) of the wavefunction,
+  mapped around the hue wheel. This reveals nodal structure and, in a
+  superposition, moving interference as time advances.
+
+In a superposition the interference pattern evolves in time. For a single
+state the density is stationary, which is physically correct: the time factor
+has unit magnitude and cancels out of |psi|^2. The phase, however, still rotates
+for a single state, so phase mode animates even with one state.
+
+Part 2 - build and run
+----------------------
+Requirements on this machine:
+  Apple Clang with C++17
+  CMake (arm64): /opt/homebrew/bin/cmake
+  Homebrew libraries: glfw, glew, glm
+  OpenGL framework (comes with the SDK)
+
+The stock /usr/local/bin/cmake is x86_64 and fails with the arm64 command line
+tools, so build.sh uses /opt/homebrew/bin/cmake when it exists.
+
+Build:
+  cd ~/Desktop/atom-sim
+  ./build.sh
+
+The script runs cmake with -DCMAKE_PREFIX_PATH=$(brew --prefix), then builds
+into build/. The executable is build/atom_sim.
+
+Run interactively (no arguments):
+  ./build/atom_sim
+The program asks, in order:
+  number of states (1-4)
+  for each state: n, l, m; if more than one state, also weight and phase
+  particle samples (10000-500000)
+  color palette (fire, ice, viridis, mono)
+  color by phase (y/n)
+  animate time evolution (y/n)
+  auto-rotate (y/n)
+  show reference grid (y/n)
+  export point cloud path (empty for none)
+Pressing enter accepts the value shown in brackets.
+
+Run non-interactively with flags. Any flag skips the prompt:
+  --state n,l,m[,weight[,phase]]   add one state; repeat up to four times
+  --n n / --l l / --m m            set state 1 quantum numbers
+  --samples n                      number of sampled points
+  --palette name                   fire, ice, viridis, mono
+  --phase-view                     start in phase mode
+  --no-animation                   freeze time
+  --grid / --no-grid               reference grid on or off
+  --rotate / --no-rotate           camera auto-rotation on or off
+  --export file.ply                write the point cloud after generation
+  -h / --help                      print help
+
+Examples:
+  ./build/atom_sim --n 3 --l 2 --m 1 --samples 100000
+  ./build/atom_sim --state 2,1,0,1,0 --state 3,2,1,0.8,1.2 --palette ice --phase-view
+  ./build/atom_sim --state 4,3,2 --samples 50000 --export cloud.ply --no-grid
+
+Part 3 - project structure
+--------------------------
+CMakeLists.txt
+  Declares C++17, finds OpenGL / glfw3 / GLEW / glm, lists the sources, links
+  the libraries and defines GL_SILENCE_DEPRECATION on Apple.
+
+build.sh
+  Small wrapper that picks the arm64 CMake and configures with the Homebrew
+  prefix. Keeps the build reproducible on this Mac.
+
+include/orbital_math.h, src/orbital_math.cpp
+  All the physics. Quantum numbers, sampling distributions, special functions,
+  wavefunction evaluation, palettes and the CDF sampler.
+
+include/particle_system.h, src/particle_system.cpp
+  Owns the sampled points, their per-state complex amplitudes, the interleaved
+  vertex buffer, the palette, the view mode and the color update step.
+
+include/camera.h, src/camera.cpp
+  Orbit camera: target, radius, azimuth, elevation, view and projection matrices.
+
+include/renderer.h, src/renderer.cpp
+  OpenGL setup, shaders, GPU buffers, particle / nucleus / grid drawing.
+
+include/shaders.h
+  GLSL source as raw string literals. One program is used for points and lines.
+
+include/app_config.h, src/app_config.cpp
+  Interactive prompt, command-line parsing, validation, help text and palette
+  names.
+
+include/point_cloud_export.h, src/point_cloud_export.cpp
+  ASCII PLY writer for the sampled cloud.
+
+src/main.cpp
+  GLFW window, callbacks, application state, keyboard commands, frame loop.
+
+docs/
+  This manual and its PDF version.
+
+Part 4 - the physics
+--------------------
+Quantum numbers
+  n   principal, 1..7 in this program. Sets the energy and overall size.
+  l   angular momentum, 0..n-1. Sets the shape: 0=s, 1=p, 2=d, 3=f, 4=g, 5=h.
+  m   magnetic, -l..l. Sets the orientation of the angular part.
+
+Atomic units are used throughout: Bohr radius a0 = 1, hbar = 1, electron
+mass = 1. Energies are therefore E_n = -1/(2 n^2) hartree.
+
+Wavefunction
+  psi_nlm(r, theta, phi) = R_nl(r) * Y_l^m(theta, phi)
+  Probability density is |psi|^2. To sample positions we must use the volume
+  element dV = r^2 sin(theta) dr dtheta dphi, so the three one-dimensional
+  sampling densities are:
+    radial:     p(r)     proportional to r^2 |R_nl(r)|^2
+    polar:      p(theta) proportional to sin(theta) |P_l^|m|(cos theta)|^2
+    azimuthal:  p(phi)   uniform on [0, 2 pi)
+  phi is uniform because the hydrogen density is independent of phi for any
+  single m state; only the complex phase carries phi.
+
+Radial part
+  rho = 2 r / n
+  k = n - l - 1, alpha = 2 l + 1
+  norm = sqrt( (2/n)^3 * (n-l-1)! / (2 n (n+l)!) )
+  R_nl(r) = norm * exp(-rho/2) * rho^l * L_k^alpha(rho)
+  L is the associated Laguerre polynomial. The code evaluates it by the stable
+  upward recurrence:
+    L_0 = 1
+    L_1 = 1 + alpha - rho
+    L_j = ((2j - 1 + alpha - rho) L_(j-1) - (j - 1 + alpha) L_(j-2)) / j
+  Factorials are computed with std::tgamma, since (x)! = tgamma(x+1).
+
+Angular part
+  x = cos(theta), order = |m|
+  P_l^order(x) is the associated Legendre function, computed by the standard
+  recurrence:
+    P_mm    = (-1)^m (1-x^2)^(m/2)
+    P_(m+1)m = x (2m+1) P_mm
+    P_ll    = ((2l-1) x P_(l-1)m - (l+m-1) P_(l-2)m) / (l-m)
+  The normalization constant is
+    sqrt( (2l+1)/(4 pi) * (l-order)! / (l+order)! )
+  Negative m uses Y_l^(-|m|) = (-1)^|m| (Y_l^|m|)*, which changes the sign only
+  when |m| is odd. This is implemented in spatial_wavefunction().
+
+superposition
+  For states k with real weights w_k and phases phi_k, the total wavefunction
+  at position x and time t is
+    Psi(x,t) = sum_k w_k exp(i phi_k) psi_k(x) exp(-i E_k t)
+  with E_k = -1/(2 n_k^2), so exp(-i E_k t) = exp(+i t/(2 n_k^2)).
+  The density is |Psi|^2 and the phase is arg(Psi).
+
+  Evaluating spatial_wavefunction for every state at a point gives a complex
+  number for each state. At time t, each of those is rotated by the angle
+  phi_k + t/(2 n_k^2) and multiplied by w_k, then all are summed. Because the
+  rotation angle depends only on the state and the current time, the code
+  computes its sine and cosine once per state per frame, not once per point.
+
+Part 5 - sampling pipeline
+--------------------------
+Single state
+  OrbitalSampler builds two cumulative distribution tables when its quantum
+  numbers are set: 8192 radial bins over [0, 12 n^2 + 5] and 2048 angular bins
+  over [0, pi]. Each bin accumulates the unnormalized pdf from the previous
+  section, then the table is divided by its total so it ends at 1. To draw a
+  sample, a uniform u in [0,1] is found in the table by binary search and the
+  position is linearly interpolated between neighboring bins. This is inverse
+  CDF sampling, and it gives exact distributions up to table resolution.
+  The three sampled spherical coordinates are converted to Cartesian with
+    x = r sin(theta) cos(phi)
+    y = r cos(theta)
+    z = r sin(theta) sin(phi)
+  y is the polar axis, matching the camera up vector.
+
+Superposition (two to four states)
+  There is no simple closed-form CDF for a sum of orbitals, so the program uses
+  importance resampling:
+    1. Generate twice as many candidates as needed. For each candidate, pick a
+       source state k with probability proportional to w_k^2 and draw a point
+       from that state's own CDF sampler.
+    2. At that point, compute the complex spatial amplitude of every state.
+       The proposal density is q(x) = sum_j p_j |psi_j(x)|^2 where p_j are the
+       normalized squared weights. The target is |Psi(x,0)|^2.
+    3. Give the candidate importance weight target / proposal.
+    4. Draw the final points from the candidate list using a discrete
+       distribution built from those weights.
+  This makes the final cloud follow the superposition density even though each
+  candidate came from only one of the component distributions.
+
+Color scaling
+  The density values of the final points are collected, the 99.5th percentile
+  is picked with std::nth_element, and that value is used as the reference for
+  the heatmap. Using a percentile rather than the maximum stops one bright
+  outlier from washing out the whole cloud. This also makes the color scale
+  stable as n changes, since the wavefunction normalization shrinks like n^-3/2.
+
+Part 6 - rendering
+------------------
+Vertex format
+  Each particle is six floats in one interleaved buffer:
+    x, y, z, red, green, blue
+  Positions are written once when samples are regenerated. Colors are rewritten
+  each frame by ParticleSystem::update_colors, then the buffer is uploaded with
+  glBufferData. One glDrawArrays(GL_POINTS) call draws the entire cloud.
+
+Shaders
+  Vertex shader: multiplies position by the view and projection matrices and
+  sets gl_PointSize from a uniform size scaled by 45 / -viewZ and clamped to
+  1..14 pixels, so distant points shrink slightly.
+  Fragment shader: discards pixels outside a circular point sprite, applies a
+  smooth radial falloff, and multiplies alpha by a uniform opacity. A separate
+  uniform uPointShape makes the same program draw plain lines for the grid,
+  since gl_PointCoord is meaningless for line primitives.
+
+Blending
+  Additive blending (SRC_ALPHA, ONE) makes dense regions accumulate toward
+  white, which reads naturally as "more probable". The depth mask is disabled
+  while drawing points, and the depth test is disabled entirely for the cloud,
+  because order does not matter for additive accumulation. The grid is drawn
+  first with depth writes on.
+
+Nucleus and grid
+  A single bright point at the origin is drawn with a larger point size. The
+  grid is a set of lines on the y=0 plane, 40 units across with 20 divisions,
+  with brighter red and blue center lines for the axes and a green vertical
+  axis. It can be hidden with --no-grid or the h key.
+
+Camera
+  Spherical orbit around a target point. Position is
+    target + radius * (sin(elev)cos(azim), cos(elev), sin(elev)sin(azim))
+  with elevation clamped just inside 0..pi to avoid the pole singularity.
+  Left drag changes azimuth and elevation, right drag or shift-drag moves the
+  target along the camera right and up vectors, scroll multiplies the radius
+  by exp(-amount * 0.12). The view matrix comes from glm::lookAt and the
+  projection from glm::perspective with a 45 degree field of view.
+  When n changes, the camera distance jumps to 2.5 n^2 + 15 so larger shells
+  stay framed.
+
+Part 7 - code walkthrough
+-------------------------
+orbital_math.cpp
+  associated_laguerre(k, alpha, x)
+    Upward recurrence for L_k^alpha. Returns 1 for k <= 0.
+  associated_legendre(l, m, x)
+    Upward recurrence for P_l^m with the Condon-Shortley phase. m is taken as
+    |m| by every caller.
+  radial_wavefunction(n, l, r)
+    Uses the closed form above with std::tgamma for the normalization.
+  angular_probability_density(l, m, theta)
+    Normalized |Y_l^m|^2 without the phi factor, so it integrates to 1/(2 pi)
+    over theta with the sin(theta) weight.
+  probability_density(q, r, theta)
+    Product of the two, used for the sample density and for the CDF tables.
+  heatmap(t, palette)
+    Six color stops interpolated linearly. Palettes are fire, ice, viridis and
+    mono. heatmap(t) is a convenience wrapper for fire.
+  spatial_wavefunction(state, r, theta, phi)
+    Returns a Complex with the real spatial part of psi times exp(i m phi),
+    including the sign rule for negative m. The state's weight and phase are
+    NOT applied here; they are applied later so time evolution is cheap.
+  phase_color(phase)
+    Maps a phase in -pi..pi around the HSV hue wheel at full saturation.
+  OrbitalSampler
+    Holds the quantum numbers and the two CDF tables. rebuild_tables is called
+    whenever n, l or m changes. generate(count, seed) draws that many samples
+    using one mt19937 engine; sample_one exposes a single draw for the
+    superposition proposal loop.
+
+particle_system.cpp
+  spherical_from_point
+    Recovers r, theta and phi from a stored Cartesian point.
+  accumulate
+    Sums the complex amplitudes of all states at a point using the state phases
+    only. Used for the static reference density.
+  regenerate
+    Handles the single-state fast path and the superposition importance
+    sampling path, stores positions and per-state amplitudes, computes the
+    reference density and fills the position components of the vertex buffer.
+  update_colors(time)
+    Computes one sine/cosine pair per state, sums the rotated amplitudes for
+    every point, then writes either heatmap or phase colors. This is the only
+    work done per frame on the CPU.
+
+camera.cpp
+  position, view_matrix, projection_matrix, orbit, pan, zoom, set_aspect and
+  set_distance. All state is kept in target, radius, azimuth, elevation and
+  aspect; matrices are rebuilt on demand.
+
+renderer.cpp
+  compile_shader and compile_shaders check GLSL compilation and linking and
+  print errors to stderr. initialize creates the three VAO/VBO pairs and sets
+  GL state. render clears the screen, draws the grid, the cloud and the nucleus
+  in that order. shutdown releases everything.
+
+app_config.cpp
+  to_lower is used for case-insensitive palette and boolean input. read_int,
+  read_double, read_bool and read_text implement the prompt with defaults and
+  retry on bad input. parse_state splits the --state comma list. parse_command_line
+  handles all flags and clamps the sample count. prompt_config asks the full
+  set of questions. print_help prints the flag reference.
+
+main.cpp
+  App holds all live state. The GLFW callbacks forward mouse and key events to
+  the camera and to handle_key. regenerate reseeds, rebuilds samples, applies
+  the current time to colors and uploads the buffer. set_states pushes a new
+  state list into the particle system and reframes the camera if n changed.
+  The frame loop advances camera rotation and time, updates colors, uploads
+  the buffer and renders.
+
+point_cloud_export.cpp
+  Writes an ASCII PLY file: a small header declaring one vertex element with
+  float x/y/z and uchar red/green/blue, followed by one line per point. The
+  file can be opened directly in Blender, MeshLab or CloudCompare.
+
+Part 8 - controls
+-----------------
+  left drag          orbit camera
+  right drag         pan camera
+  scroll             zoom
+  w / s              n up / down for state 1
+  e / d              l up / down for state 1
+  r / f              m up / down for state 1
+  t / g              add or remove 25000 samples
+  c                  cycle color palette
+  v                  toggle density / phase view
+  p                  pause / play time evolution
+  h                  toggle reference grid
+  space              toggle camera auto-rotation
+  1 2 3 4            presets 1s, 2p, 3d, 4f
+  5                  superposition demo: 2p + 3d with a phase offset
+  q or escape        quit
+
+All quantum number changes are clamped to valid ranges: n in 1..7, l in
+0..n-1, m in -l..l. Weights are clamped to be non-negative.
+
+Part 9 - data flow, start to finish
+-----------------------------------
+  main parses flags or runs the prompt
+    -> AppConfig holds states, samples, palette and toggles
+    -> GLFW window and GLEW are initialized
+    -> Renderer creates shaders and buffers
+    -> set_states clamps and passes states to ParticleSystem
+    -> ParticleSystem rebuilds one CDF sampler per state
+    -> single state: draw points directly from its CDF
+       multiple states: draw candidates from the mixed proposal, weight them,
+       resample the final cloud
+    -> complex amplitudes are stored for every point and every state
+    -> reference density is taken from the 99.5th percentile
+    -> positions go into the vertex buffer
+    -> the first color pass fills the buffer
+    -> PLY export happens if requested
+    -> frame loop: advance time, recompute colors from rotated amplitudes,
+       upload, render points and grid, swap buffers, poll events
+
+Part 10 - performance notes
+---------------------------
+  RCDF table: 8192 bins, angular CDF table: 2048 bins, rebuilt only when the
+  quantum numbers of a state change.
+  Superposition generates 2 * sample_count candidates and stores a complex
+  amplitude per state per retained point. At 100000 points and four states the
+  amplitude storage is about 6.4 MB.
+  Per frame the CPU does one complex rotate-and-add per point per state, plus
+  a color lookup, and uploads 24 bytes per point. At 100000 points that is
+  2.4 MB per frame, which is comfortable on this machine.
+  Raise the sample count with t, lower it with g, if the frame rate drops.
+
+Part 11 - limitations
+---------------------
+  Non-relativistic Schrödinger solution with an infinite-mass nucleus.
+  No spin, fine structure, Lamb shift or external fields.
+  One electron per state; there is no electron-electron interaction, so this
+  models hydrogen and hydrogen-like orbitals only.
+  The radial tail is cut at 12 n^2 + 5 bohr. The remaining probability is
+  negligible for the supported n range.
+  The superposition density is sampled at t=0; later times recolor the same
+  points rather than resampling new positions. For visualization this shows
+  the interference pattern moving through the cloud.
+  Additive blending saturates very dense regions to white by design.
+
+Part 12 - verification performed
+--------------------------------
+  The radial probability density integrates to 1 for several n and l values.
+  Single-state and multi-state runs start without GL errors or crashes.
+  Superposition positions were checked to be non-degenerate after fixing the
+  vertex buffer write.
+  Time evolution was checked by comparing color buffers at t=0 and t=2.5:
+  thousands of color components change, confirming that interference animates.
+  Phase view was checked to produce varied hue colors across the cloud.
+  ASCII PLY export was checked for a correct header and the right vertex count.
+  Interactive and command-line input paths were both exercised.
+
+Part 13 - coding conventions used
+----------------------------------
+  No space between a keyword or function name and its parenthesis: if(x){,
+  for(...){, void foo(){
+  No space between the closing parenthesis and the opening brace.
+  Function bodies stay as one contiguous block; a blank line is used only when
+  the code moves to a distinct section.
+  All console output is lowercase.
+  Identifiers use snake_case; types use UpperCamelCase.
